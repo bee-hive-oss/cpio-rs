@@ -1,0 +1,7 @@
+{
+  "args": [],
+  "expect_exit": 2,
+  "expect_stderr_contains": [
+    "--help"
+  ]
+}

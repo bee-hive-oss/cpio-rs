@@ -1,0 +1,14 @@
+Usage: cpio [OPTION...] [destination-directory]
+Copy files to and from archives.
+
+  -o, --create               create an archive (copy-out)
+  -i, --extract              extract from an archive (copy-in)
+  -p, --pass-through         copy files from one directory to another
+  -t, --list                 list contents of an archive
+      --help                 display this help and exit
+      --usage                display a short usage message
+      --version              output version information and exit
+
+Report bugs to <bug-cpio@gnu.org>.
+GNU cpio home page: <https://www.gnu.org/software/cpio/>
+General help using GNU software: <https://www.gnu.org/gethelp/>

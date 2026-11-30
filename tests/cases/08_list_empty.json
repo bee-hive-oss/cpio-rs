@@ -1,0 +1,10 @@
+{
+  "args": [
+    "-t"
+  ],
+  "stdin": "",
+  "expect_exit": 2,
+  "expect_stderr_contains": [
+    "archive"
+  ]
+}

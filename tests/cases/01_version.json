@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--version"
+  ],
+  "expect_exit": 0,
+  "stdout_contains": [
+    "cpio (GNU cpio) 2.15",
+    "Phil Nelson"
+  ]
+}

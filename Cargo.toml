@@ -1,0 +1,11 @@
+[package]
+name = "cpio"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Faithful Rust port of GNU cpio 2.15"
+publish = false
+
+[[bin]]
+name = "cpio"
+path = "src/main.rs"

@@ -1,0 +1,7 @@
+{
+  "args": [
+    "-ov"
+  ],
+  "stdin": "",
+  "expect_exit": 0
+}
