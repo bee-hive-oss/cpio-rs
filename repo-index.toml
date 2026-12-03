@@ -8,3 +8,11 @@ auto = true                       # automatic SCOREBOARD.md rows
 
 [tests]
 command = "./check.sh"            # the public test command, run on GitHub and on Levo
+
+[github_ci]
+reference = "/usr/local/bin/cpio"
+tool = "cpio (GNU cpio) 2.15"
+
+[github_ci.counts]
+GNU_SELFCHECK = { total = 17, min = 5 }
+GNU_TESTSUITE = { total = 17, min = 0 }
