@@ -455,9 +455,10 @@ fn install_deferred_symlink(
         return Err(std::io::Error::other("refusing to follow a symlink"));
     }
     // Issue #2 records symlinks and creates them only after every regular file
-    // and directory. Parent-directory creation for symlinks is left to the
-    // later -d ticket, so a missing parent is not filled in here.
-    let _ = make_directories;
+    // and directory. With -d, create the missing parent chain before the link.
+    if make_directories {
+        create_parent_dirs(root, rel)?;
+    }
     let dest = root.join(rel);
     if let Ok(meta) = std::fs::symlink_metadata(&dest) {
         if meta.is_dir() && !meta.file_type().is_symlink() {
@@ -713,6 +714,51 @@ mod tests {
             std::fs::read_link(dest.join("alias")).unwrap(),
             std::path::Path::new("note.txt")
         );
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn make_directories_creates_parents_for_nested_symlink() {
+        let dest = temp_dir("symlink-parents");
+        let mut archive = Vec::new();
+        push_newc(
+            &mut archive,
+            "usr/lib/libexpat.so.1",
+            S_IFLNK | 0o777,
+            b"libexpat.so.1.6.0",
+        );
+        finish_newc(&mut archive);
+
+        extract_archive(&archive, &dest, true).unwrap();
+
+        assert!(dest.join("usr").is_dir());
+        assert!(dest.join("usr/lib").is_dir());
+        let link = dest.join("usr/lib/libexpat.so.1");
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            std::path::Path::new("libexpat.so.1.6.0")
+        );
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn nested_symlink_without_make_directories_does_not_create_parents() {
+        let dest = temp_dir("symlink-no-parents");
+        let mut archive = Vec::new();
+        push_newc(
+            &mut archive,
+            "usr/lib/libexpat.so.1",
+            S_IFLNK | 0o777,
+            b"libexpat.so.1.6.0",
+        );
+        finish_newc(&mut archive);
+
+        extract_archive(&archive, &dest, false).unwrap();
+
+        assert!(!dest.join("usr").exists());
+        assert!(!dest.join("usr/lib/libexpat.so.1").exists());
         let _ = std::fs::remove_dir_all(&dest);
     }
 }
