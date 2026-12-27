@@ -114,15 +114,405 @@ fn probe_extract<R: std::io::Read>(reader: &mut R) -> Result<(), ProbeError> {
     }
 }
 
-fn extract_mode() -> i32 {
+fn extract_mode(make_directories: bool) -> i32 {
     let mut stdin = std::io::stdin();
-    match probe_extract(&mut stdin) {
+    let mut data = Vec::new();
+    if std::io::Read::read_to_end(&mut stdin, &mut data).is_err() {
+        eprintln!("cpio: premature end of archive");
+        return 2;
+    }
+    let mut cursor = std::io::Cursor::new(data.as_slice());
+    match probe_extract(&mut cursor) {
+        Ok(()) => {}
+        Err(_) => {
+            eprintln!("cpio: premature end of archive");
+            return 2;
+        }
+    }
+    let root = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(_) => {
+            eprintln!("cpio: Cannot open: No such file or directory");
+            return 2;
+        }
+    };
+    match extract_archive(&data, &root, make_directories) {
         Ok(()) => 0,
         Err(_) => {
             eprintln!("cpio: premature end of archive");
             2
         }
     }
+}
+
+const S_IFMT: u32 = 0o170000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFREG: u32 = 0o100000;
+const S_IFLNK: u32 = 0o120000;
+
+#[derive(Debug, Clone)]
+struct Member {
+    name: Vec<u8>,
+    mode: u32,
+    data: Vec<u8>,
+}
+
+#[derive(Debug)]
+enum ExtractError {
+    BadArchive,
+}
+
+fn align4(n: usize) -> usize {
+    (4 - (n % 4)) % 4
+}
+
+fn parse_hex8(bytes: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    u32::from_str_radix(text, 16).ok()
+}
+
+fn parse_octal(bytes: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    u32::from_str_radix(text, 8).ok()
+}
+
+fn read_newc_members(data: &[u8]) -> Result<Vec<Member>, ExtractError> {
+    let mut members = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        if pos + 110 > data.len() {
+            return Err(ExtractError::BadArchive);
+        }
+        let header = &data[pos..pos + 110];
+        if !(header.starts_with(b"070701") || header.starts_with(b"070702")) {
+            return Err(ExtractError::BadArchive);
+        }
+        let mode = parse_hex8(&header[14..22]).ok_or(ExtractError::BadArchive)?;
+        let filesize = parse_hex8(&header[54..62]).ok_or(ExtractError::BadArchive)? as usize;
+        let namesize = parse_hex8(&header[94..102]).ok_or(ExtractError::BadArchive)? as usize;
+        if namesize == 0 {
+            return Err(ExtractError::BadArchive);
+        }
+        let name_start = pos + 110;
+        let name_end = name_start.checked_add(namesize).ok_or(ExtractError::BadArchive)?;
+        if name_end > data.len() {
+            return Err(ExtractError::BadArchive);
+        }
+        let mut name = data[name_start..name_end].to_vec();
+        if name.last() == Some(&0) {
+            name.pop();
+        }
+        let after_name = name_end + align4(110 + namesize);
+        let data_end = after_name.checked_add(filesize).ok_or(ExtractError::BadArchive)?;
+        if data_end > data.len() {
+            return Err(ExtractError::BadArchive);
+        }
+        let body = data[after_name..data_end].to_vec();
+        pos = data_end + align4(filesize);
+        if name == b"TRAILER!!!" {
+            break;
+        }
+        members.push(Member { name, mode, data: body });
+        if pos > data.len() {
+            return Err(ExtractError::BadArchive);
+        }
+    }
+    Ok(members)
+}
+
+fn read_odc_members(data: &[u8]) -> Result<Vec<Member>, ExtractError> {
+    let mut members = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        if pos + 76 > data.len() {
+            return Err(ExtractError::BadArchive);
+        }
+        let header = &data[pos..pos + 76];
+        if !header.starts_with(b"070707") {
+            return Err(ExtractError::BadArchive);
+        }
+        let mode = parse_octal(&header[18..24]).ok_or(ExtractError::BadArchive)?;
+        let namesize = parse_octal(&header[59..65]).ok_or(ExtractError::BadArchive)? as usize;
+        let filesize = parse_octal(&header[65..76]).ok_or(ExtractError::BadArchive)? as usize;
+        if namesize == 0 {
+            return Err(ExtractError::BadArchive);
+        }
+        let name_start = pos + 76;
+        let name_end = name_start.checked_add(namesize).ok_or(ExtractError::BadArchive)?;
+        if name_end > data.len() {
+            return Err(ExtractError::BadArchive);
+        }
+        let mut name = data[name_start..name_end].to_vec();
+        if name.last() == Some(&0) {
+            name.pop();
+        }
+        let data_end = name_end.checked_add(filesize).ok_or(ExtractError::BadArchive)?;
+        if data_end > data.len() {
+            return Err(ExtractError::BadArchive);
+        }
+        let body = data[name_end..data_end].to_vec();
+        pos = data_end;
+        if name == b"TRAILER!!!" {
+            break;
+        }
+        members.push(Member { name, mode, data: body });
+    }
+    Ok(members)
+}
+
+fn read_bin_members(data: &[u8], swap: bool) -> Result<Vec<Member>, ExtractError> {
+    fn u16_at(bytes: &[u8], swap: bool) -> u16 {
+        if swap {
+            u16::from_be_bytes([bytes[0], bytes[1]])
+        } else {
+            u16::from_le_bytes([bytes[0], bytes[1]])
+        }
+    }
+    let mut members = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        if pos + 26 > data.len() {
+            return Err(ExtractError::BadArchive);
+        }
+        let header = &data[pos..pos + 26];
+        let magic = u16_at(&header[0..2], swap);
+        if magic != 0o070707 {
+            return Err(ExtractError::BadArchive);
+        }
+        let mode = u16_at(&header[6..8], swap) as u32;
+        let namesize = u16_at(&header[20..22], swap) as usize;
+        let filesize = ((u16_at(&header[22..24], swap) as usize) << 16)
+            | (u16_at(&header[24..26], swap) as usize);
+        if namesize == 0 {
+            return Err(ExtractError::BadArchive);
+        }
+        let name_start = pos + 26;
+        let name_end = name_start.checked_add(namesize).ok_or(ExtractError::BadArchive)?;
+        if name_end > data.len() {
+            return Err(ExtractError::BadArchive);
+        }
+        let mut name = data[name_start..name_end].to_vec();
+        if name.last() == Some(&0) {
+            name.pop();
+        }
+        // Binary headers pad the name and the file data to an even length.
+        let name_padded = name_end + (namesize % 2);
+        let data_end = name_padded.checked_add(filesize).ok_or(ExtractError::BadArchive)?;
+        if data_end > data.len() {
+            return Err(ExtractError::BadArchive);
+        }
+        let body = data[name_padded..data_end].to_vec();
+        pos = data_end + (filesize % 2);
+        if name == b"TRAILER!!!" {
+            break;
+        }
+        members.push(Member { name, mode, data: body });
+    }
+    Ok(members)
+}
+
+fn parse_members(data: &[u8]) -> Result<Vec<Member>, ExtractError> {
+    if data.starts_with(b"070701") || data.starts_with(b"070702") {
+        read_newc_members(data)
+    } else if data.starts_with(b"070707") {
+        read_odc_members(data)
+    } else if data.starts_with(&[0xc7, 0x71]) {
+        read_bin_members(data, false)
+    } else if data.starts_with(&[0x71, 0xc7]) {
+        read_bin_members(data, true)
+    } else {
+        Err(ExtractError::BadArchive)
+    }
+}
+
+fn safe_relative(name: &[u8]) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, Path};
+    let path = Path::new(std::ffi::OsStr::from_bytes(name));
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => continue,
+            Component::ParentDir => return None,
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn is_symlink(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// True when any parent component of `rel` is a symlink already on disk.
+fn parent_chain_has_symlink(root: &std::path::Path, rel: &std::path::Path) -> bool {
+    let components: Vec<_> = rel.components().collect();
+    if components.len() <= 1 {
+        return false;
+    }
+    let mut current = root.to_path_buf();
+    for component in &components[..components.len() - 1] {
+        current.push(component.as_os_str());
+        if is_symlink(&current) {
+            return true;
+        }
+    }
+    false
+}
+
+fn create_parent_dirs(root: &std::path::Path, rel: &std::path::Path) -> std::io::Result<()> {
+    let Some(parent) = rel.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut current = root.to_path_buf();
+    for component in parent.components() {
+        current.push(component.as_os_str());
+        if is_symlink(&current) {
+            return Err(std::io::Error::other("refusing to follow a symlink"));
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::other("parent is not a directory"));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn remove_if_symlink_or_file(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || meta.is_file() => std::fs::remove_file(path),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn extract_directory(
+    root: &std::path::Path,
+    rel: &std::path::Path,
+    make_directories: bool,
+) -> std::io::Result<()> {
+    if parent_chain_has_symlink(root, rel) {
+        return Err(std::io::Error::other("refusing to follow a symlink"));
+    }
+    if make_directories {
+        create_parent_dirs(root, rel)?;
+    }
+    let dest = root.join(rel);
+    if is_symlink(&dest) {
+        std::fs::remove_file(&dest)?;
+    }
+    match std::fs::create_dir(&dest) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && dest.is_dir() => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn extract_regular(
+    root: &std::path::Path,
+    rel: &std::path::Path,
+    body: &[u8],
+    make_directories: bool,
+) -> std::io::Result<()> {
+    if parent_chain_has_symlink(root, rel) {
+        return Err(std::io::Error::other("refusing to follow a symlink"));
+    }
+    if make_directories {
+        create_parent_dirs(root, rel)?;
+    }
+    let dest = root.join(rel);
+    // Replace a symlink at the destination itself instead of writing through it.
+    if is_symlink(&dest) {
+        std::fs::remove_file(&dest)?;
+    }
+    std::fs::write(&dest, body)
+}
+
+fn install_deferred_symlink(
+    root: &std::path::Path,
+    rel: &std::path::Path,
+    target: &[u8],
+    make_directories: bool,
+) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    if parent_chain_has_symlink(root, rel) {
+        return Err(std::io::Error::other("refusing to follow a symlink"));
+    }
+    // Issue #2 records symlinks and creates them only after every regular file
+    // and directory. Parent-directory creation for symlinks is left to the
+    // later -d ticket, so a missing parent is not filled in here.
+    let _ = make_directories;
+    let dest = root.join(rel);
+    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            // A later entry created this path as a real directory. Leave it.
+            return Ok(());
+        }
+        remove_if_symlink_or_file(&dest)?;
+    }
+    let target = std::ffi::OsStr::from_bytes(target);
+    std::os::unix::fs::symlink(target, &dest)
+}
+
+fn extract_archive(
+    data: &[u8],
+    root: &std::path::Path,
+    make_directories: bool,
+) -> Result<(), ExtractError> {
+    let members = parse_members(data)?;
+    let mut deferred = Vec::new();
+    for member in &members {
+        let Some(rel) = safe_relative(&member.name) else {
+            continue;
+        };
+        let kind = member.mode & S_IFMT;
+        if kind == S_IFLNK {
+            deferred.push((rel, member.data.clone()));
+            continue;
+        }
+        let result = if kind == S_IFDIR {
+            extract_directory(root, &rel, make_directories)
+        } else if kind == S_IFREG {
+            extract_regular(root, &rel, &member.data, make_directories)
+        } else {
+            Ok(())
+        };
+        let _ = result;
+    }
+    for (rel, target) in deferred {
+        let _ = install_deferred_symlink(root, &rel, &target, make_directories);
+    }
+    Ok(())
+}
+
+fn wants_extract(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| {
+        arg == "--extract"
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('i'))
+    })
+}
+
+fn wants_make_directories(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| {
+        arg == "--make-directories"
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('d'))
+    })
 }
 
 fn main() {
@@ -136,8 +526,8 @@ fn main() {
         print!("{}", version_text());
         return;
     }
-    if args.iter().skip(1).any(|a| a == "-i" || a == "--extract") {
-        std::process::exit(extract_mode());
+    if wants_extract(&args) {
+        std::process::exit(extract_mode(wants_make_directories(&args)));
     }
 
     // Not yet a full implementation. Exit 2 so the official suite records a
@@ -222,5 +612,107 @@ mod tests {
             chunk: 1,
         };
         assert_eq!(probe_extract(&mut pipe), Err(ProbeError::NotAnArchive));
+    }
+
+    fn newc_header(mode: u32, filesize: u32, namesize: u32) -> Vec<u8> {
+        let mut header = Vec::new();
+        header.extend_from_slice(b"070701");
+        for value in [
+            0, mode, 0, 0, 1, 0, filesize, 0, 0, 0, 0, namesize, 0,
+        ] {
+            header.extend_from_slice(format!("{value:08x}").as_bytes());
+        }
+        assert_eq!(header.len(), 110);
+        header
+    }
+
+    fn push_newc(archive: &mut Vec<u8>, name: &str, mode: u32, body: &[u8]) {
+        let mut name_bytes = name.as_bytes().to_vec();
+        name_bytes.push(0);
+        let namesize = name_bytes.len() as u32;
+        archive.extend_from_slice(&newc_header(mode, body.len() as u32, namesize));
+        archive.extend_from_slice(&name_bytes);
+        let name_pad = align4(110 + name_bytes.len());
+        archive.extend(std::iter::repeat_n(0, name_pad));
+        archive.extend_from_slice(body);
+        let data_pad = align4(body.len());
+        archive.extend(std::iter::repeat_n(0, data_pad));
+    }
+
+    fn finish_newc(archive: &mut Vec<u8>) {
+        push_newc(archive, "TRAILER!!!", 0, b"");
+    }
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cpio-rs-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn planted_symlink_does_not_redirect_later_entry() {
+        let base = temp_dir("defer-symlink");
+        let dest = base.join("dest");
+        let outside = base.join("outside");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+
+        let mut archive = Vec::new();
+        // Symlink points at the sibling directory outside the destination.
+        push_newc(&mut archive, "link", S_IFLNK | 0o777, b"../outside");
+        push_newc(
+            &mut archive,
+            "link/pwned",
+            S_IFREG | 0o644,
+            b"escaped",
+        );
+        finish_newc(&mut archive);
+
+        extract_archive(&archive, &dest, true).unwrap();
+
+        assert!(
+            !outside.join("pwned").exists(),
+            "later entry was written through the planted symlink"
+        );
+        let escaped = std::fs::read(outside.join("pwned")).unwrap_or_default();
+        assert_ne!(escaped, b"escaped");
+        // The planted link itself is installed only after other entries, and
+        // must not have been used as a parent while those entries were written.
+        let link = dest.join("link");
+        if link.exists() || is_symlink(&link) {
+            let meta = std::fs::symlink_metadata(&link).unwrap();
+            assert!(
+                meta.file_type().is_symlink() || meta.is_dir(),
+                "link path should be the deferred symlink or a real directory"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn deferred_symlink_is_created_after_regular_files() {
+        let dest = temp_dir("defer-order");
+        let mut archive = Vec::new();
+        push_newc(&mut archive, "note.txt", S_IFREG | 0o644, b"hello");
+        push_newc(&mut archive, "alias", S_IFLNK | 0o777, b"note.txt");
+        finish_newc(&mut archive);
+
+        extract_archive(&archive, &dest, false).unwrap();
+
+        assert_eq!(std::fs::read(dest.join("note.txt")).unwrap(), b"hello");
+        let meta = std::fs::symlink_metadata(dest.join("alias")).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_link(dest.join("alias")).unwrap(),
+            std::path::Path::new("note.txt")
+        );
+        let _ = std::fs::remove_dir_all(&dest);
     }
 }
