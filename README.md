@@ -1,5 +1,13 @@
 # cpio-rs
 
+[![CI](https://img.shields.io/github/actions/workflow/status/bee-hive-oss/cpio-rs/.github/workflows/ci.yml?branch=main&label=CI)](https://github.com/bee-hive-oss/cpio-rs/blob/main/.github/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![1/17](https://img.shields.io/badge/official_suite-1%2F17-yellow)](SCOREBOARD.md)
+
+Part of [Bee Hive OSS](https://beehive-oss.pages.dev).
+
+cpio-rs is a faithful Rust port of GNU cpio 2.15. The current official-suite score is 1/17. The full history is in [SCOREBOARD.md](SCOREBOARD.md).
+
 A faithful Rust port of [GNU cpio](https://www.gnu.org/software/cpio/) 2.15.
 The program is meant to match GNU cpio: the same messages, exit codes, and
 files written. It does not add features beyond that port.
