@@ -4,9 +4,10 @@
 //! option parsing and the rest of the tool.
 
 fn program_name() -> String {
-    std::env::args()
-        .next()
-        .unwrap_or_else(|| "cpio".to_string())
+    std::env::args_os().next().map_or_else(
+        || "cpio".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 fn version_text() -> &'static str {
@@ -502,11 +503,39 @@ fn extract_archive(
     Ok(())
 }
 
+/// True for copy-in with nothing but options that keep it a plain extraction.
+///
+/// Everything else (`-t`, `-F FILE`, a pattern, ...) is not supported yet and
+/// must end in exit status 2, not in an extraction nobody asked for.
 fn wants_extract(args: &[String]) -> bool {
-    args.iter().skip(1).any(|arg| {
-        arg == "--extract"
-            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('i'))
-    })
+    let mut extract = false;
+    let mut args = args.iter().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--extract" => extract = true,
+            "--format" if args.next().is_some_and(|format| format == "newc") => {}
+            // The format is detected, a leading "/" is always removed, no block
+            // count is printed, and owners are never restored.
+            "--make-directories" | "--preserve-modification-time" | "--unconditional"
+            | "--verbose" | "--quiet" | "--no-absolute-filenames" | "--format=newc"
+            | "--no-preserve-owner" => {}
+            _ => {
+                let Some(flags) = arg.strip_prefix('-').filter(|flags| !flags.is_empty()) else {
+                    return false;
+                };
+                let (flags, format) = match flags.split_once('H') {
+                    Some((flags, "")) => (flags, args.next().map(String::as_str)),
+                    Some((flags, format)) => (flags, Some(format)),
+                    None => (flags, Some("newc")),
+                };
+                if format != Some("newc") || !flags.chars().all(|c| "Bdimuv".contains(c)) {
+                    return false;
+                }
+                extract |= flags.contains('i');
+            }
+        }
+    }
+    extract
 }
 
 fn wants_make_directories(args: &[String]) -> bool {
@@ -516,16 +545,34 @@ fn wants_make_directories(args: &[String]) -> bool {
     })
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let prog = program_name();
-    if args.iter().any(|a| a == "--help") {
-        print!("{}", help_text());
-        return;
+/// True when `option` is given before a `--`. After it every argument is a file name.
+fn given(args: &[String], option: &str) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| a == option)
+}
+
+/// Print a text and return the exit status. `print!` would panic on a full
+/// device or a closed pipe.
+fn print_text(mut out: impl std::io::Write, text: &str) -> i32 {
+    if let Err(err) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        let reason = err.to_string();
+        let reason = reason.split(" (os error").next().unwrap_or_default();
+        eprintln!("cpio: stdout: write error: {reason}");
+        return 2;
     }
-    if args.iter().any(|a| a == "--version") {
-        print!("{}", version_text());
-        return;
+    0
+}
+
+fn main() {
+    // Arguments are only compared with option names, so replaced bytes are harmless.
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let prog = program_name();
+    if given(&args, "--help") {
+        std::process::exit(print_text(std::io::stdout(), help_text()));
+    }
+    if given(&args, "--version") {
+        std::process::exit(print_text(std::io::stdout(), version_text()));
     }
     if wants_extract(&args) {
         std::process::exit(extract_mode(wants_make_directories(&args)));
@@ -560,6 +607,23 @@ mod tests {
         let body = help_text();
         assert!(body.contains("--create"));
         assert!(body.contains("bug-cpio@gnu.org"));
+    }
+
+    #[test]
+    fn options_end_at_two_dashes() {
+        let help = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+            given(&args, "--help")
+        };
+        assert!(help("x -c --help"));
+        assert!(!help("x -c -- --help"));
+    }
+
+    #[test]
+    fn a_failed_write_is_an_exit_status() {
+        assert_eq!(print_text(Vec::new(), "text"), 0);
+        // A slice that is too short stands for a full device.
+        assert_eq!(print_text([0u8; 2].as_mut_slice(), "text"), 2);
     }
 
     struct ShortPipe {
@@ -655,6 +719,44 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn only_a_plain_extraction_extracts() {
+        let wants = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+            wants_extract(&args)
+        };
+        for line in [
+            "cpio -i",
+            "cpio -idmv",
+            "cpio -d -i",
+            "cpio --extract --unconditional",
+            "cpio -idm --quiet",
+            "cpio -id -H newc",
+            "cpio -idHnewc",
+            "cpio -idmB --no-preserve-owner --format newc",
+            "cpio -i --format=newc --no-absolute-filenames",
+        ] {
+            assert!(wants(line), "{line}");
+        }
+        for line in [
+            "cpio -it",
+            "cpio -i --list",
+            "cpio -i -t",
+            "cpio -i *.txt",
+            "cpio -iF a.cpio",
+            "cpio -i --no-such-option",
+            "cpio -o -Hbin",
+            "cpio -i -H odc",
+            "cpio -i -H",
+            "cpio -i --format",
+            "cpio -i --format odc",
+            "cpio -d",
+            "cpio -i -",
+        ] {
+            assert!(!wants(line), "{line}");
+        }
     }
 
     #[test]
