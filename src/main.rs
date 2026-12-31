@@ -181,24 +181,43 @@ fn end_at_nul(name: &mut Vec<u8>) {
     name.truncate(end);
 }
 
-fn parse_hex8(bytes: &[u8]) -> Option<u32> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    u32::from_str_radix(text, 16).ok()
-}
-
-fn parse_octal(bytes: &[u8]) -> Option<u32> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    u32::from_str_radix(text, 8).ok()
+/// Read a number with `bits` bits per digit, like GNU cpio: one with a damaged
+/// digit ends there with a warning, and reading goes on.
+fn parse_number(field: &[u8], bits: u32) -> usize {
+    let mut value = 0;
+    for &byte in field
+        .iter()
+        .skip_while(|b| **b == b' ')
+        .take_while(|b| **b != 0)
+    {
+        value <<= bits;
+        let Some(digit) = char::from(byte).to_digit(1 << bits) else {
+            eprintln!("cpio: Malformed number {}", String::from_utf8_lossy(field));
+            break;
+        };
+        value += digit as usize;
+    }
+    value
 }
 
 /// Position of the next header after damaged data, as in GNU cpio.
-fn skip_junk(data: &[u8], pos: usize, magics: &[&[u8; 6]]) -> Result<usize, ExtractError> {
-    let junk = data[pos..]
-        .windows(6)
-        .position(|bytes| magics.iter().any(|magic| bytes == *magic))
+fn skip_junk(data: &[u8], pos: usize, magics: &[&[u8]]) -> Result<usize, ExtractError> {
+    let junk = (0..data.len() - pos)
+        .find(|junk| {
+            magics
+                .iter()
+                .any(|magic| data[pos + junk..].starts_with(magic))
+        })
         .ok_or(ExtractError::BadArchive)?;
     eprintln!("cpio: warning: skipped {junk} bytes of junk");
     Ok(pos + junk)
+}
+
+/// Warn about a header without a name and return its size. How much of the data
+/// after it belongs to the member is unknown, `skip_junk` finds the next header.
+fn no_name(header_size: usize) -> usize {
+    eprintln!("cpio: malformed header: file name of zero length");
+    header_size
 }
 
 fn read_newc_members(data: &[u8], members: &mut Vec<Member>) -> Result<(), ExtractError> {
@@ -212,11 +231,12 @@ fn read_newc_members(data: &[u8], members: &mut Vec<Member>) -> Result<(), Extra
             pos = skip_junk(data, pos, &[b"070701", b"070702"])?;
             continue;
         }
-        let mode = parse_hex8(&header[14..22]).ok_or(ExtractError::BadArchive)?;
-        let filesize = parse_hex8(&header[54..62]).ok_or(ExtractError::BadArchive)? as usize;
-        let namesize = parse_hex8(&header[94..102]).ok_or(ExtractError::BadArchive)? as usize;
+        let mode = parse_number(&header[14..22], 4) as u32;
+        let filesize = parse_number(&header[54..62], 4);
+        let namesize = parse_number(&header[94..102], 4);
         if namesize == 0 {
-            return Err(ExtractError::BadArchive);
+            pos += no_name(110);
+            continue;
         }
         let name_start = pos + 110;
         let name_end = name_start.checked_add(namesize).ok_or(ExtractError::BadArchive)?;
@@ -254,11 +274,12 @@ fn read_odc_members(data: &[u8], members: &mut Vec<Member>) -> Result<(), Extrac
             pos = skip_junk(data, pos, &[b"070707"])?;
             continue;
         }
-        let mode = parse_octal(&header[18..24]).ok_or(ExtractError::BadArchive)?;
-        let namesize = parse_octal(&header[59..65]).ok_or(ExtractError::BadArchive)? as usize;
-        let filesize = parse_octal(&header[65..76]).ok_or(ExtractError::BadArchive)? as usize;
+        let mode = parse_number(&header[18..24], 3) as u32;
+        let namesize = parse_number(&header[59..65], 3);
+        let filesize = parse_number(&header[65..76], 3);
         if namesize == 0 {
-            return Err(ExtractError::BadArchive);
+            pos += no_name(76);
+            continue;
         }
         let name_start = pos + 76;
         let name_end = name_start.checked_add(namesize).ok_or(ExtractError::BadArchive)?;
@@ -301,14 +322,17 @@ fn read_bin_members(
         let header = &data[pos..pos + 26];
         let magic = u16_at(&header[0..2], swap);
         if magic != 0o070707 {
-            return Err(ExtractError::BadArchive);
+            let magic: &[u8] = if swap { &[0x71, 0xc7] } else { &[0xc7, 0x71] };
+            pos = skip_junk(data, pos, &[magic])?;
+            continue;
         }
         let mode = u16_at(&header[6..8], swap) as u32;
         let namesize = u16_at(&header[20..22], swap) as usize;
         let filesize = ((u16_at(&header[22..24], swap) as usize) << 16)
             | (u16_at(&header[24..26], swap) as usize);
         if namesize == 0 {
-            return Err(ExtractError::BadArchive);
+            pos += no_name(26);
+            continue;
         }
         let name_start = pos + 26;
         let name_end = name_start.checked_add(namesize).ok_or(ExtractError::BadArchive)?;
@@ -842,6 +866,58 @@ mod tests {
         assert!(extract_archive(&archive, &dest, false).is_ok());
         assert_eq!(std::fs::read(dest.join("c")).unwrap(), b"3");
         let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// Names of the members of an archive that is read to its end.
+    fn names_in(archive: &[u8]) -> Vec<Vec<u8>> {
+        let mut members = Vec::new();
+        assert!(parse_members(archive, &mut members).is_ok());
+        members.into_iter().map(|member| member.name).collect()
+    }
+
+    #[test]
+    fn a_damaged_number_does_not_cost_the_other_members() {
+        let mut archive = Vec::new();
+        push_newc(&mut archive, "a", S_IFREG | 0o644, b"1");
+        let second = archive.len();
+        push_newc(&mut archive, "b", S_IFREG | 0o644, b"2");
+        push_newc(&mut archive, "c", S_IFREG | 0o644, b"3");
+        finish_newc(&mut archive);
+        // The last digit of the mode.
+        archive[second + 21] = 0xff;
+        assert_eq!(names_in(&archive), [b"a", b"b", b"c"]);
+        // The size of the name becomes zero.
+        archive[second + 101] = b'0';
+        assert_eq!(names_in(&archive), [b"a", b"c"]);
+
+        assert_eq!(parse_number(b" 1f", 4), 0x1f);
+        assert_eq!(parse_number(b"17\x007", 3), 0o17);
+        assert_eq!(parse_number(b"1x7", 3), 0o10);
+    }
+
+    #[test]
+    fn junk_in_a_binary_archive_is_skipped() {
+        for swap in [false, true] {
+            let mut archive = Vec::new();
+            for (name, body) in [("a\0", "1\0"), ("b\0", "2\0"), ("TRAILER!!!\0\0", "")] {
+                let name_size = name.trim_end_matches('\0').len() as u16 + 1;
+                let mode = (S_IFREG | 0o644) as u16;
+                let size = body.trim_end_matches('\0').len() as u16;
+                for value in [0o070707, 0, 0, mode, 0, 0, 1, 0, 0, 0, name_size, 0, size] {
+                    archive.extend(if swap {
+                        value.to_be_bytes()
+                    } else {
+                        value.to_le_bytes()
+                    });
+                }
+                archive.extend(name.as_bytes());
+                archive.extend(body.as_bytes());
+                if name == "a\0" {
+                    archive.extend(b"JUNK!");
+                }
+            }
+            assert_eq!(names_in(&archive), [b"a", b"b"]);
+        }
     }
 
     #[test]
