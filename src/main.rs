@@ -169,7 +169,14 @@ fn align4(n: usize) -> usize {
 
 /// End a name at its first NUL, like GNU cpio. Some writers pad the name with
 /// several of them to align the file data.
+///
+/// A name without a NUL at its end is damaged. GNU cpio warns and leaves the
+/// member out; here the name becomes empty and `parse_members` drops it.
 fn end_at_nul(name: &mut Vec<u8>) {
+    if name.last() != Some(&0) {
+        eprintln!("cpio: malformed header: file name is not nul-terminated");
+        name.clear();
+    }
     let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
     name.truncate(end);
 }
@@ -328,7 +335,7 @@ fn read_bin_members(
 
 /// Append all members to `members`. After an error it holds those before the damage.
 fn parse_members(data: &[u8], members: &mut Vec<Member>) -> Result<(), ExtractError> {
-    if data.starts_with(b"070701") || data.starts_with(b"070702") {
+    let parsed = if data.starts_with(b"070701") || data.starts_with(b"070702") {
         read_newc_members(data, members)
     } else if data.starts_with(b"070707") {
         read_odc_members(data, members)
@@ -338,7 +345,9 @@ fn parse_members(data: &[u8], members: &mut Vec<Member>) -> Result<(), ExtractEr
         read_bin_members(data, true, members)
     } else {
         Err(ExtractError::BadArchive)
-    }
+    };
+    members.retain(|member| !member.name.is_empty());
+    parsed
 }
 
 fn safe_relative(name: &[u8]) -> Option<std::path::PathBuf> {
@@ -836,6 +845,25 @@ mod tests {
     }
 
     #[test]
+    fn a_member_with_a_damaged_name_is_left_out() {
+        let dest = temp_dir("damaged-name");
+        let mut archive = Vec::new();
+        push_newc(&mut archive, "a", S_IFREG | 0o644, b"1");
+        let name_end = archive.len() + 110 + 1;
+        push_newc(&mut archive, "b", S_IFREG | 0o644, b"2");
+        push_newc(&mut archive, "c", S_IFREG | 0o644, b"3");
+        finish_newc(&mut archive);
+        assert_eq!(archive[name_end], 0);
+        archive[name_end] = b'@';
+        assert!(extract_archive(&archive, &dest, false).is_ok());
+        let mut names: Vec<_> =
+            std::fs::read_dir(&dest).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["a", "c"]);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
     fn deferred_symlink_is_created_after_regular_files() {
         let dest = temp_dir("defer-order");
         let mut archive = Vec::new();
@@ -861,7 +889,7 @@ mod tests {
             (&b"a\0"[..], &b"a"[..]),
             (b"TRAILER!!!\0\0\0", b"TRAILER!!!"),
             (b"a\0b\0", b"a"),
-            (b"a", b"a"),
+            (b"a", b""),
         ] {
             let mut bytes = stored.to_vec();
             end_at_nul(&mut bytes);
