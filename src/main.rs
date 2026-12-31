@@ -167,6 +167,13 @@ fn align4(n: usize) -> usize {
     (4 - (n % 4)) % 4
 }
 
+/// End a name at its first NUL, like GNU cpio. Some writers pad the name with
+/// several of them to align the file data.
+fn end_at_nul(name: &mut Vec<u8>) {
+    let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+    name.truncate(end);
+}
+
 fn parse_hex8(bytes: &[u8]) -> Option<u32> {
     let text = std::str::from_utf8(bytes).ok()?;
     u32::from_str_radix(text, 16).ok()
@@ -177,8 +184,17 @@ fn parse_octal(bytes: &[u8]) -> Option<u32> {
     u32::from_str_radix(text, 8).ok()
 }
 
-fn read_newc_members(data: &[u8]) -> Result<Vec<Member>, ExtractError> {
-    let mut members = Vec::new();
+/// Position of the next header after damaged data, as in GNU cpio.
+fn skip_junk(data: &[u8], pos: usize, magics: &[&[u8; 6]]) -> Result<usize, ExtractError> {
+    let junk = data[pos..]
+        .windows(6)
+        .position(|bytes| magics.iter().any(|magic| bytes == *magic))
+        .ok_or(ExtractError::BadArchive)?;
+    eprintln!("cpio: warning: skipped {junk} bytes of junk");
+    Ok(pos + junk)
+}
+
+fn read_newc_members(data: &[u8], members: &mut Vec<Member>) -> Result<(), ExtractError> {
     let mut pos = 0usize;
     loop {
         if pos + 110 > data.len() {
@@ -186,7 +202,8 @@ fn read_newc_members(data: &[u8]) -> Result<Vec<Member>, ExtractError> {
         }
         let header = &data[pos..pos + 110];
         if !(header.starts_with(b"070701") || header.starts_with(b"070702")) {
-            return Err(ExtractError::BadArchive);
+            pos = skip_junk(data, pos, &[b"070701", b"070702"])?;
+            continue;
         }
         let mode = parse_hex8(&header[14..22]).ok_or(ExtractError::BadArchive)?;
         let filesize = parse_hex8(&header[54..62]).ok_or(ExtractError::BadArchive)? as usize;
@@ -200,9 +217,7 @@ fn read_newc_members(data: &[u8]) -> Result<Vec<Member>, ExtractError> {
             return Err(ExtractError::BadArchive);
         }
         let mut name = data[name_start..name_end].to_vec();
-        if name.last() == Some(&0) {
-            name.pop();
-        }
+        end_at_nul(&mut name);
         let after_name = name_end + align4(110 + namesize);
         let data_end = after_name.checked_add(filesize).ok_or(ExtractError::BadArchive)?;
         if data_end > data.len() {
@@ -218,11 +233,10 @@ fn read_newc_members(data: &[u8]) -> Result<Vec<Member>, ExtractError> {
             return Err(ExtractError::BadArchive);
         }
     }
-    Ok(members)
+    Ok(())
 }
 
-fn read_odc_members(data: &[u8]) -> Result<Vec<Member>, ExtractError> {
-    let mut members = Vec::new();
+fn read_odc_members(data: &[u8], members: &mut Vec<Member>) -> Result<(), ExtractError> {
     let mut pos = 0usize;
     loop {
         if pos + 76 > data.len() {
@@ -230,7 +244,8 @@ fn read_odc_members(data: &[u8]) -> Result<Vec<Member>, ExtractError> {
         }
         let header = &data[pos..pos + 76];
         if !header.starts_with(b"070707") {
-            return Err(ExtractError::BadArchive);
+            pos = skip_junk(data, pos, &[b"070707"])?;
+            continue;
         }
         let mode = parse_octal(&header[18..24]).ok_or(ExtractError::BadArchive)?;
         let namesize = parse_octal(&header[59..65]).ok_or(ExtractError::BadArchive)? as usize;
@@ -244,9 +259,7 @@ fn read_odc_members(data: &[u8]) -> Result<Vec<Member>, ExtractError> {
             return Err(ExtractError::BadArchive);
         }
         let mut name = data[name_start..name_end].to_vec();
-        if name.last() == Some(&0) {
-            name.pop();
-        }
+        end_at_nul(&mut name);
         let data_end = name_end.checked_add(filesize).ok_or(ExtractError::BadArchive)?;
         if data_end > data.len() {
             return Err(ExtractError::BadArchive);
@@ -258,10 +271,14 @@ fn read_odc_members(data: &[u8]) -> Result<Vec<Member>, ExtractError> {
         }
         members.push(Member { name, mode, data: body });
     }
-    Ok(members)
+    Ok(())
 }
 
-fn read_bin_members(data: &[u8], swap: bool) -> Result<Vec<Member>, ExtractError> {
+fn read_bin_members(
+    data: &[u8],
+    swap: bool,
+    members: &mut Vec<Member>,
+) -> Result<(), ExtractError> {
     fn u16_at(bytes: &[u8], swap: bool) -> u16 {
         if swap {
             u16::from_be_bytes([bytes[0], bytes[1]])
@@ -269,7 +286,6 @@ fn read_bin_members(data: &[u8], swap: bool) -> Result<Vec<Member>, ExtractError
             u16::from_le_bytes([bytes[0], bytes[1]])
         }
     }
-    let mut members = Vec::new();
     let mut pos = 0usize;
     loop {
         if pos + 26 > data.len() {
@@ -293,9 +309,7 @@ fn read_bin_members(data: &[u8], swap: bool) -> Result<Vec<Member>, ExtractError
             return Err(ExtractError::BadArchive);
         }
         let mut name = data[name_start..name_end].to_vec();
-        if name.last() == Some(&0) {
-            name.pop();
-        }
+        end_at_nul(&mut name);
         // Binary headers pad the name and the file data to an even length.
         let name_padded = name_end + (namesize % 2);
         let data_end = name_padded.checked_add(filesize).ok_or(ExtractError::BadArchive)?;
@@ -309,18 +323,19 @@ fn read_bin_members(data: &[u8], swap: bool) -> Result<Vec<Member>, ExtractError
         }
         members.push(Member { name, mode, data: body });
     }
-    Ok(members)
+    Ok(())
 }
 
-fn parse_members(data: &[u8]) -> Result<Vec<Member>, ExtractError> {
+/// Append all members to `members`. After an error it holds those before the damage.
+fn parse_members(data: &[u8], members: &mut Vec<Member>) -> Result<(), ExtractError> {
     if data.starts_with(b"070701") || data.starts_with(b"070702") {
-        read_newc_members(data)
+        read_newc_members(data, members)
     } else if data.starts_with(b"070707") {
-        read_odc_members(data)
+        read_odc_members(data, members)
     } else if data.starts_with(&[0xc7, 0x71]) {
-        read_bin_members(data, false)
+        read_bin_members(data, false, members)
     } else if data.starts_with(&[0x71, 0xc7]) {
-        read_bin_members(data, true)
+        read_bin_members(data, true, members)
     } else {
         Err(ExtractError::BadArchive)
     }
@@ -477,7 +492,9 @@ fn extract_archive(
     root: &std::path::Path,
     make_directories: bool,
 ) -> Result<(), ExtractError> {
-    let members = parse_members(data)?;
+    // A damaged archive still gives its intact members. The error comes at the end.
+    let mut members = Vec::new();
+    let parsed = parse_members(data, &mut members);
     let mut deferred = Vec::new();
     for member in &members {
         let Some(rel) = safe_relative(&member.name) else {
@@ -500,7 +517,7 @@ fn extract_archive(
     for (rel, target) in deferred {
         let _ = install_deferred_symlink(root, &rel, &target, make_directories);
     }
-    Ok(())
+    parsed
 }
 
 /// True for copy-in with nothing but options that keep it a plain extraction.
@@ -800,6 +817,25 @@ mod tests {
     }
 
     #[test]
+    fn intact_members_of_a_damaged_archive_are_extracted() {
+        let dest = temp_dir("damaged");
+        let mut archive = Vec::new();
+        push_newc(&mut archive, "a", S_IFREG | 0o644, b"1");
+        archive.extend_from_slice(b"JUNK");
+        push_newc(&mut archive, "b", S_IFREG | 0o644, b"2");
+        let intact = archive.len();
+        push_newc(&mut archive, "c", S_IFREG | 0o644, b"3");
+        assert!(extract_archive(&archive[..intact + 50], &dest, false).is_err());
+        assert_eq!(std::fs::read(dest.join("a")).unwrap(), b"1");
+        assert_eq!(std::fs::read(dest.join("b")).unwrap(), b"2");
+        assert!(!dest.join("c").exists());
+        finish_newc(&mut archive);
+        assert!(extract_archive(&archive, &dest, false).is_ok());
+        assert_eq!(std::fs::read(dest.join("c")).unwrap(), b"3");
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
     fn deferred_symlink_is_created_after_regular_files() {
         let dest = temp_dir("defer-order");
         let mut archive = Vec::new();
@@ -817,6 +853,20 @@ mod tests {
             std::path::Path::new("note.txt")
         );
         let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn names_end_at_the_first_nul() {
+        for (stored, name) in [
+            (&b"a\0"[..], &b"a"[..]),
+            (b"TRAILER!!!\0\0\0", b"TRAILER!!!"),
+            (b"a\0b\0", b"a"),
+            (b"a", b"a"),
+        ] {
+            let mut bytes = stored.to_vec();
+            end_at_nul(&mut bytes);
+            assert_eq!(bytes, name);
+        }
     }
 
     #[test]
