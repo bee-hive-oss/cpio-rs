@@ -4,7 +4,7 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![1/17](https://img.shields.io/badge/official_suite-1%2F17-yellow)](SCOREBOARD.md)
 
-Part of [Bee Hive OSS](https://beehive-oss.pages.dev).
+Part of [Bee Hive OSS](https://beehiveoss.org).
 
 cpio-rs is a faithful Rust port of GNU cpio 2.15. The current official-suite score is 1/17. The full history is in [SCOREBOARD.md](SCOREBOARD.md).
 
